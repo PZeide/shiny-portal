@@ -51,7 +51,7 @@ impl ScreenshotPortal {
         ScreenshotTarget::Area as u32
     }
 
-    #[zbus(property)]
+    #[zbus(property, name = "version")]
     async fn version(&self) -> u32 {
         3
     }

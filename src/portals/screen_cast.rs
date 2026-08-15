@@ -153,7 +153,7 @@ impl ScreenCastPortal {
         (CursorMode::Hidden | CursorMode::Embedded).bits()
     }
 
-    #[zbus(property)]
+    #[zbus(property, name = "version")]
     async fn version(&self) -> u32 {
         6
     }
