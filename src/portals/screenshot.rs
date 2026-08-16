@@ -65,32 +65,33 @@ impl ScreenshotPortal {
         options: ScreenshotOptions,
     ) -> zbus::fdo::Result<PortalResponse<ScreenshotResult>> {
         info!("taking screenshot for app {app_id}");
-        Request::register(connection.object_server(), &request_handle).await?;
-
-        debug!(
-            "screenshot options: modal={:?}, interactive={:?}, target={:?}, permission_store_checked={:?}",
-            options.modal, options.interactive, options.target, options.permission_store_checked
-        );
-
-        if let Some(target) = options.target
-            && target != ScreenshotTarget::Area
-        {
-            warn!(
-                "screenshot target {target:?} requested, but only area selection is supported; continuing with area selection"
+        Request::run(connection.object_server(), &request_handle, async {
+            debug!(
+                "screenshot options: modal={:?}, interactive={:?}, target={:?}, permission_store_checked={:?}",
+                options.modal, options.interactive, options.target, options.permission_store_checked
             );
-        }
 
-        let uri = match self.capture_area().await {
-            Ok(Some(uri)) => uri,
-            Ok(None) => return Ok(PortalResponse::Cancelled),
-            Err(err) => {
-                warn!("screenshot failed: {err:#}");
-                return Ok(PortalResponse::Other);
+            if let Some(target) = options.target
+                && target != ScreenshotTarget::Area
+            {
+                warn!(
+                    "screenshot target {target:?} requested, but only area selection is supported; continuing with area selection"
+                );
             }
-        };
 
-        info!("screenshot saved to {uri}");
-        Ok(PortalResponse::Success(ScreenshotResult { uri }))
+            let uri = match self.capture_area().await {
+                Ok(Some(uri)) => uri,
+                Ok(None) => return Ok(PortalResponse::Cancelled),
+                Err(err) => {
+                    warn!("screenshot failed: {err:#}");
+                    return Ok(PortalResponse::Other);
+                }
+            };
+
+            info!("screenshot saved to {uri}");
+            Ok(PortalResponse::Success(ScreenshotResult { uri }))
+        })
+        .await
     }
 }
 

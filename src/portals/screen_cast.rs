@@ -168,34 +168,35 @@ impl ScreenCastPortal {
     ) -> zbus::fdo::Result<PortalResponse<CreateSessionResult>> {
         info!("creating screencast session for app {app_id} at {session_handle}");
 
-        Request::register(connection.object_server(), &request_handle).await?;
+        Request::run(connection.object_server(), &request_handle, async {
+            Session::register(
+                connection.object_server(),
+                &session_handle,
+                ScreenCastSession {
+                    session_handle: session_handle.to_owned().into(),
+                    options: ScreenCastOptions::default(),
+                    cast_thread: None,
+                },
+                |inner| {
+                    let session_handle = inner.session_handle.clone();
+                    let thread = inner.cast_thread.take();
 
-        Session::register(
-            connection.object_server(),
-            &session_handle,
-            ScreenCastSession {
-                session_handle: session_handle.to_owned().into(),
-                options: ScreenCastOptions::default(),
-                cast_thread: None,
-            },
-            |inner| {
-                let session_handle = inner.session_handle.clone();
-                let thread = inner.cast_thread.take();
-
-                async move {
-                    info!("removing screencast session {session_handle:?}");
-                    if let Some(thread) = thread {
-                        debug!("stopping active pw stream for {session_handle:?}");
-                        thread.stop();
+                    async move {
+                        info!("removing screencast session {session_handle:?}");
+                        if let Some(thread) = thread {
+                            debug!("stopping active pw stream for {session_handle:?}");
+                            thread.stop();
+                        }
                     }
-                }
-            },
-        )
-        .await?;
+                },
+            )
+            .await?;
 
-        Ok(PortalResponse::Success(CreateSessionResult {
-            session_id: session_handle.to_string(),
-        }))
+            Ok(PortalResponse::Success(CreateSessionResult {
+                session_id: session_handle.to_string(),
+            }))
+        })
+        .await
     }
 
     async fn select_sources(
@@ -207,48 +208,52 @@ impl ScreenCastPortal {
         options: SelectSourcesOptions,
     ) -> zbus::fdo::Result<PortalResponse> {
         info!("selecting screencast sources for app {app_id} in {session_handle}");
-        Request::register(connection.object_server(), &request_handle).await?;
+        Request::run(connection.object_server(), &request_handle, async {
+            let Some(session_interface) =
+                Session::<ScreenCastSession>::get(connection.object_server(), &session_handle)
+                    .await
+            else {
+                warn!("session {session_handle:?} not found");
+                return Ok(PortalResponse::Other);
+            };
 
-        let Some(session_interface) =
-            Session::<ScreenCastSession>::get(connection.object_server(), &session_handle).await
-        else {
-            warn!("session {session_handle:?} not found");
-            return Ok(PortalResponse::Other);
-        };
+            let mut session = session_interface.get_mut().await;
 
-        let mut session = session_interface.get_mut().await;
-
-        if let Some(types) = options.types {
-            session.inner.options.source_types = types;
-        }
-
-        if options.multiple == Some(true) {
-            warn!("multiple source selection is not supported; only one source will be returned");
-        }
-
-        if let Some(mode) = options.cursor_mode {
-            if mode == CursorMode::Metadata {
-                warn!("metadata cursor mode is unsupported; using embedded cursor mode");
-                session.inner.options.cursor_mode = CursorMode::Embedded;
-            } else {
-                session.inner.options.cursor_mode = mode;
+            if let Some(types) = options.types {
+                session.inner.options.source_types = types;
             }
-        }
 
-        if let Some(restore_data) = options.restore_data {
-            session.inner.options.restore_data = Some(restore_data);
-        }
+            if options.multiple == Some(true) {
+                warn!(
+                    "multiple source selection is not supported; only one source will be returned"
+                );
+            }
 
-        if let Some(mode) = options.persist_mode {
-            session.inner.options.persist_mode = mode;
-        }
+            if let Some(mode) = options.cursor_mode {
+                if mode == CursorMode::Metadata {
+                    warn!("metadata cursor mode is unsupported; using embedded cursor mode");
+                    session.inner.options.cursor_mode = CursorMode::Embedded;
+                } else {
+                    session.inner.options.cursor_mode = mode;
+                }
+            }
 
-        debug!(
-            "session {session_handle:?} options updated: {:?}",
-            session.inner.options
-        );
+            if let Some(restore_data) = options.restore_data {
+                session.inner.options.restore_data = Some(restore_data);
+            }
 
-        Ok(PortalResponse::Success(HashMap::new()))
+            if let Some(mode) = options.persist_mode {
+                session.inner.options.persist_mode = mode;
+            }
+
+            debug!(
+                "session {session_handle:?} options updated: {:?}",
+                session.inner.options
+            );
+
+            Ok(PortalResponse::Success(HashMap::new()))
+        })
+        .await
     }
 
     async fn start(
@@ -261,155 +266,161 @@ impl ScreenCastPortal {
         _options: HashMap<String, Value<'_>>,
     ) -> zbus::fdo::Result<PortalResponse<StartResult>> {
         info!("starting screencast for app {app_id} in {session_handle}");
-        Request::register(connection.object_server(), &request_handle).await?;
-
-        let Some(session_interface) =
-            Session::<ScreenCastSession>::get(connection.object_server(), &session_handle).await
-        else {
-            warn!("session {session_handle:?} not found");
-            return Ok(PortalResponse::Other);
-        };
-
-        let mut session = session_interface.get_mut().await;
-        let options = &session.inner.options;
-        let persist_mode = options.persist_mode;
-        let overlay_cursor = options.cursor_mode == CursorMode::Embedded;
-
-        let capture = match DirectCapture::connect() {
-            Ok(capture) => capture,
-            Err(err) => {
-                warn!("failed to create wayland capture connection: {err}");
-                return Ok(PortalResponse::Other);
-            }
-        };
-
-        let restored_source = options
-            .restore_data
-            .as_ref()
-            .and_then(decode_restore_data)
-            .and_then(|payload| resolve_restore_payload(&capture, options.source_types, payload));
-
-        let (target, source_type, restore_payload, allow_restore_token) =
-            if let Some(restored_source) = restored_source {
-                info!("restored screencast source from portal restore data");
-                restored_source
-            } else {
-                let share_result = match self
-                    .shell
-                    .share_picker(SharePickerOptions {
-                        allow_monitor: Some(options.source_types.contains(SourceType::Monitor)),
-                        allow_window: Some(options.source_types.contains(SourceType::Window)),
-                        allow_custom_region: Some(false),
-                        allow_restore_token_default: restore_token_default(options),
-                        dialog_parent_window_handle: Some(parent_window),
-                    })
+        Request::run(connection.object_server(), &request_handle, async {
+            let Some(session_interface) =
+                Session::<ScreenCastSession>::get(connection.object_server(), &session_handle)
                     .await
-                {
-                    Ok(result) => result,
-                    Err(err) => {
-                        warn!("share picker failed: {err}");
-                        return Ok(PortalResponse::Other);
-                    }
-                };
+            else {
+                warn!("session {session_handle:?} not found");
+                return Ok(PortalResponse::Other);
+            };
 
-                let SharePickerResult::Selected {
-                    result: selection, ..
-                } = share_result
-                else {
-                    info!("share picker was cancelled");
-                    return Ok(PortalResponse::Cancelled);
-                };
+            let mut session = session_interface.get_mut().await;
+            let options = &session.inner.options;
+            let persist_mode = options.persist_mode;
+            let overlay_cursor = options.cursor_mode == CursorMode::Embedded;
 
-                match selection {
-                    SelectionResult::Monitor {
-                        monitor,
-                        allow_restore_token,
-                    } => {
-                        let Some(output) = capture.outputs().iter().find(|o| o.name == monitor)
-                        else {
-                            warn!("selected monitor {monitor} was not found");
-                            return Ok(PortalResponse::Other);
-                        };
-
-                        info!("selected monitor source: {monitor}");
-                        (
-                            CaptureTarget::Output(output.output.clone()),
-                            SourceType::Monitor,
-                            RestoreTokenPayload::Monitor { monitor },
-                            allow_restore_token,
-                        )
-                    }
-                    SelectionResult::Window {
-                        stable_id,
-                        clazz,
-                        title,
-                        allow_restore_token,
-                        ..
-                    } => {
-                        let Some(window) = capture
-                            .toplevels()
-                            .iter()
-                            .find(|w| w.identifier == stable_id)
-                        else {
-                            warn!("selected window {stable_id} was not found");
-                            return Ok(PortalResponse::Other);
-                        };
-
-                        info!("selected window source: {stable_id}");
-                        (
-                            CaptureTarget::Toplevel(window.handle.clone()),
-                            SourceType::Window,
-                            RestoreTokenPayload::Window {
-                                class: clazz,
-                                title,
-                            },
-                            allow_restore_token,
-                        )
-                    }
-                    SelectionResult::Custom { region, .. } => {
-                        warn!("custom region capture is not implemented: {region:?}");
-                        return Ok(PortalResponse::Other);
-                    }
+            let capture = match DirectCapture::connect() {
+                Ok(capture) => capture,
+                Err(err) => {
+                    warn!("failed to create wayland capture connection: {err}");
+                    return Ok(PortalResponse::Other);
                 }
             };
 
-        let cast_thread =
-            ScreencastThread::start_cast(overlay_cursor, target, capture, self.config)
-                .await
-                .map_err(|err| zbus::Error::Failure(format!("cannot start pw stream: {err}")))?;
+            let restored_source = options
+                .restore_data
+                .as_ref()
+                .and_then(decode_restore_data)
+                .and_then(|payload| {
+                    resolve_restore_payload(&capture, options.source_types, payload)
+                });
 
-        let node_id = cast_thread.node_id();
-        let pipewire_serial = cast_thread.pipewire_serial();
-        let size = cast_thread.size();
+            let (target, source_type, restore_payload, allow_restore_token) =
+                if let Some(restored_source) = restored_source {
+                    info!("restored screencast source from portal restore data");
+                    restored_source
+                } else {
+                    let share_result = match self
+                        .shell
+                        .share_picker(SharePickerOptions {
+                            allow_monitor: Some(options.source_types.contains(SourceType::Monitor)),
+                            allow_window: Some(options.source_types.contains(SourceType::Window)),
+                            allow_custom_region: Some(false),
+                            allow_restore_token_default: restore_token_default(options),
+                            dialog_parent_window_handle: Some(parent_window),
+                        })
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(err) => {
+                            warn!("share picker failed: {err}");
+                            return Ok(PortalResponse::Other);
+                        }
+                    };
 
-        if let Some(previous) = session.inner.cast_thread.replace(cast_thread) {
-            previous.stop();
-        }
+                    let SharePickerResult::Selected {
+                        result: selection, ..
+                    } = share_result
+                    else {
+                        info!("share picker was cancelled");
+                        return Ok(PortalResponse::Cancelled);
+                    };
 
-        info!("screencast started with pw node id {node_id}, serial {pipewire_serial}");
+                    match selection {
+                        SelectionResult::Monitor {
+                            monitor,
+                            allow_restore_token,
+                        } => {
+                            let Some(output) = capture.outputs().iter().find(|o| o.name == monitor)
+                            else {
+                                warn!("selected monitor {monitor} was not found");
+                                return Ok(PortalResponse::Other);
+                            };
 
-        let restore_data = if should_return_restore_token(persist_mode, allow_restore_token) {
-            restore_data_from_payload(restore_payload)
-        } else {
-            None
-        };
+                            info!("selected monitor source: {monitor}");
+                            (
+                                CaptureTarget::Output(output.output.clone()),
+                                SourceType::Monitor,
+                                RestoreTokenPayload::Monitor { monitor },
+                                allow_restore_token,
+                            )
+                        }
+                        SelectionResult::Window {
+                            stable_id,
+                            clazz,
+                            title,
+                            allow_restore_token,
+                            ..
+                        } => {
+                            let Some(window) = capture
+                                .toplevels()
+                                .iter()
+                                .find(|w| w.identifier == stable_id)
+                            else {
+                                warn!("selected window {stable_id} was not found");
+                                return Ok(PortalResponse::Other);
+                            };
 
-        let persist_mode = restore_data.as_ref().map(|_| persist_mode);
+                            info!("selected window source: {stable_id}");
+                            (
+                                CaptureTarget::Toplevel(window.handle.clone()),
+                                SourceType::Window,
+                                RestoreTokenPayload::Window {
+                                    class: clazz,
+                                    title,
+                                },
+                                allow_restore_token,
+                            )
+                        }
+                        SelectionResult::Custom { region, .. } => {
+                            warn!("custom region capture is not implemented: {region:?}");
+                            return Ok(PortalResponse::Other);
+                        }
+                    }
+                };
 
-        Ok(PortalResponse::Success(StartResult {
-            streams: vec![Stream(
-                node_id,
-                StreamProperties {
-                    position: None,
-                    size: (size.width as i32, size.height as i32),
-                    source_type,
-                    mapping_id: None,
-                    pipewire_serial,
-                },
-            )],
-            persist_mode,
-            restore_data,
-        }))
+            let cast_thread =
+                ScreencastThread::start_cast(overlay_cursor, target, capture, self.config)
+                    .await
+                    .map_err(|err| {
+                        zbus::Error::Failure(format!("cannot start pw stream: {err}"))
+                    })?;
+
+            let node_id = cast_thread.node_id();
+            let pipewire_serial = cast_thread.pipewire_serial();
+            let size = cast_thread.size();
+
+            if let Some(previous) = session.inner.cast_thread.replace(cast_thread) {
+                previous.stop();
+            }
+
+            info!("screencast started with pw node id {node_id}, serial {pipewire_serial}");
+
+            let restore_data = if should_return_restore_token(persist_mode, allow_restore_token) {
+                restore_data_from_payload(restore_payload)
+            } else {
+                None
+            };
+
+            let persist_mode = restore_data.as_ref().map(|_| persist_mode);
+
+            Ok(PortalResponse::Success(StartResult {
+                streams: vec![Stream(
+                    node_id,
+                    StreamProperties {
+                        position: None,
+                        size: (size.width as i32, size.height as i32),
+                        source_type,
+                        mapping_id: None,
+                        pipewire_serial,
+                    },
+                )],
+                persist_mode,
+                restore_data,
+            }))
+        })
+        .await
     }
 }
 
