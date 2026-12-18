@@ -9,14 +9,23 @@ const DEFAULT_CONFIG: &str = r#"# Maximum screencast capture rate. 0 disables th
 max_fps = 0
 
 # Allow PipeWire to fall back to shared-memory buffers when DMA-BUF is unavailable when screencasting.
-allow_screencast_shm = false
+allow_screencast_shm = true
 "#;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub max_fps: u32,
     pub allow_screencast_shm: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            max_fps: 0,
+            allow_screencast_shm: true,
+        }
+    }
 }
 
 impl Config {

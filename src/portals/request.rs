@@ -1,26 +1,16 @@
 use std::future::Future;
 
 use tracing::warn;
-use zbus::{ObjectServer, interface};
-use zvariant::{ObjectPath, OwnedObjectPath};
+use zbus::{ObjectPath, ObjectServer, Type, interface};
+
+use super::{PortalResponse, PortalResults};
+use tokio::sync::oneshot;
 
 pub struct Request {
-    handle_path: OwnedObjectPath,
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 impl Request {
-    async fn register(server: &ObjectServer, handle_path: &ObjectPath<'_>) -> zbus::Result<()> {
-        let request = Request {
-            handle_path: handle_path.to_owned().into(),
-        };
-
-        if server.at(handle_path, request).await? {
-            Ok(())
-        } else {
-            Err(zbus::Error::Failure("request already exists".into()))
-        }
-    }
-
     async fn unregister(server: &ObjectServer, handle_path: &ObjectPath<'_>) -> zbus::Result<()> {
         match server.remove::<Self, _>(handle_path).await {
             Ok(_) | Err(zbus::Error::InterfaceNotFound) => Ok(()),
@@ -28,16 +18,28 @@ impl Request {
         }
     }
 
-    pub async fn run<T, F>(
+    pub(super) async fn run<T, F>(
         server: &ObjectServer,
         handle_path: &ObjectPath<'_>,
         operation: F,
-    ) -> zbus::fdo::Result<T>
+    ) -> zbus::fdo::Result<(u32, PortalResults<T>)>
     where
-        F: Future<Output = zbus::fdo::Result<T>>,
+        T: Type + serde::Serialize,
+        F: Future<Output = zbus::fdo::Result<PortalResponse<T>>>,
     {
-        Self::register(server, handle_path).await?;
-        let result = operation.await;
+        let (cancel, cancelled) = oneshot::channel();
+        let request = Request {
+            cancel: Some(cancel),
+        };
+        if server.at(handle_path, request).await?.is_some() {
+            return Err(zbus::fdo::Error::Failed("request already exists".into()));
+        }
+
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => Ok(PortalResponse::Cancelled),
+            result = operation => result,
+        };
 
         if let Err(cleanup_err) = Self::unregister(server, handle_path).await {
             if result.is_ok() {
@@ -47,7 +49,7 @@ impl Request {
             warn!("failed to unregister request {handle_path}: {cleanup_err}");
         }
 
-        result
+        result.map(PortalResponse::into_reply)
     }
 }
 
@@ -55,9 +57,13 @@ impl Request {
 impl Request {
     pub async fn close(
         &mut self,
-        #[zbus(object_server)] server: &ObjectServer,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
-        Self::unregister(server, &self.handle_path).await?;
+        super::verify_frontend(connection, &header).await?;
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
         Ok(())
     }
 }

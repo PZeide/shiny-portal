@@ -2,16 +2,14 @@ use anyhow::Context;
 use enumflags2::bitflags;
 use serde_repr::{Deserialize_repr as DeserializeRepr, Serialize_repr as SerializeRepr};
 use tracing::{debug, info, warn};
-use zbus::{Connection, interface};
-use zvariant::{DeserializeDict, ObjectPath, SerializeDict, Type};
+use zbus::{Connection, DeserializeDict, ObjectPath, SerializeDict, Type, interface};
 
 use crate::{
     common::{
-        screenshot_capture::{capture_region, write_image},
+        screenshot_capture::capture_region,
         shell_ipc::{RegionSelectorOptions, RegionSelectorResult, ShinyShell},
-        wayland_capture::DirectCapture,
     },
-    portals::{PortalResponse, request::Request},
+    portals::{PortalResponse, PortalResults, request::Request},
 };
 
 #[bitflags]
@@ -25,7 +23,7 @@ enum ScreenshotTarget {
 }
 
 #[derive(Debug, DeserializeDict, Type)]
-#[zvariant(signature = "a{sv}")]
+#[zbus(signature = "a{sv}")]
 struct ScreenshotOptions {
     modal: Option<bool>,
     interactive: Option<bool>,
@@ -34,7 +32,7 @@ struct ScreenshotOptions {
 }
 
 #[derive(Debug, SerializeDict, Type)]
-#[zvariant(signature = "a{sv}")]
+#[zbus(signature = "a{sv}")]
 struct ScreenshotResult {
     uri: String,
 }
@@ -56,14 +54,17 @@ impl ScreenshotPortal {
         3
     }
 
+    #[zbus(out_args("response", "results"))]
     async fn screenshot(
         &self,
         #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         request_handle: ObjectPath<'_>,
         app_id: String,
         _parent_window: String,
         options: ScreenshotOptions,
-    ) -> zbus::fdo::Result<PortalResponse<ScreenshotResult>> {
+    ) -> zbus::fdo::Result<(u32, PortalResults<ScreenshotResult>)> {
+        super::verify_frontend(connection, &header).await?;
         info!("taking screenshot for app {app_id}");
         Request::run(connection.object_server(), &request_handle, async {
             debug!(
@@ -74,9 +75,8 @@ impl ScreenshotPortal {
             if let Some(target) = options.target
                 && target != ScreenshotTarget::Area
             {
-                warn!(
-                    "screenshot target {target:?} requested, but only area selection is supported; continuing with area selection"
-                );
+                warn!("unsupported screenshot target {target:?}");
+                return Ok(PortalResponse::Other);
             }
 
             let uri = match self.capture_area().await {
@@ -101,11 +101,7 @@ impl ScreenshotPortal {
             return Ok(None);
         };
 
-        let mut capture = DirectCapture::connect().context("Wayland connection failed")?;
-        let image = capture_region(&mut capture, &region, false).context("capture failed")?;
-        let uri = write_image(&image).context("writing the image failed")?;
-
-        Ok(Some(uri))
+        Ok(Some(capture_region(region).await?))
     }
 
     async fn select_area(&self) -> anyhow::Result<Option<crate::common::shell_ipc::CustomRegion>> {

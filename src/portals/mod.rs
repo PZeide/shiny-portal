@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use serde::{Serialize, Serializer};
-use zvariant::{OwnedValue, Type, Value};
+use serde::Serialize;
+use zbus::{OwnedVariant, Type};
 
 pub mod request;
 pub mod screen_cast;
@@ -11,20 +11,48 @@ pub mod session;
 pub const PORTAL_DBUS_NAME: &str = "org.freedesktop.impl.portal.desktop.shiny";
 pub const PORTAL_DBUS_PATH: &str = "/org/freedesktop/portal/desktop";
 
-#[derive(Type)]
-#[zvariant(signature = "(ua{sv})")]
-enum PortalResponse<T: Type + Serialize = HashMap<String, OwnedValue>> {
+enum PortalResponse<T> {
     Success(T),
     Cancelled,
     Other,
 }
 
-impl<T: Type + Serialize> Serialize for PortalResponse<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+#[derive(Serialize, Type)]
+#[serde(untagged)]
+#[zbus(signature = "a{sv}")]
+enum PortalResults<T = HashMap<String, OwnedVariant>> {
+    Data(T),
+    Empty(HashMap<String, OwnedVariant>),
+}
+
+impl<T> PortalResponse<T> {
+    fn into_reply(self) -> (u32, PortalResults<T>) {
         match self {
-            Self::Success(result) => (0, result).serialize(serializer),
-            Self::Cancelled => (1, HashMap::<String, Value>::new()).serialize(serializer),
-            Self::Other => (2, HashMap::<String, Value>::new()).serialize(serializer),
+            Self::Success(data) => (0, PortalResults::Data(data)),
+            Self::Cancelled => (1, PortalResults::Empty(HashMap::new())),
+            Self::Other => (2, PortalResults::Empty(HashMap::new())),
         }
     }
+}
+
+async fn verify_frontend(
+    connection: &zbus::Connection,
+    header: &zbus::message::Header<'_>,
+) -> zbus::fdo::Result<()> {
+    let bus = zbus::fdo::DBusProxy::new(connection).await?;
+    let owner = bus
+        .get_name_owner(
+            "org.freedesktop.portal.Desktop"
+                .try_into()
+                .expect("valid bus name"),
+        )
+        .await?;
+
+    if header.sender().map(|name| name.as_str()) != Some(owner.as_str()) {
+        return Err(zbus::fdo::Error::AccessDenied(
+            "expected desktop portal frontend".into(),
+        ));
+    }
+
+    Ok(())
 }

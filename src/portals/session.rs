@@ -1,6 +1,5 @@
 use futures_util::{FutureExt, future::BoxFuture};
-use zbus::{ObjectServer, interface, object_server::SignalEmitter};
-use zvariant::{ObjectPath, OwnedObjectPath};
+use zbus::{ObjectPath, ObjectServer, OwnedObjectPath, interface, object_server::SignalEmitter};
 
 type CleanupFn<T> = Box<dyn FnOnce(&mut T) -> BoxFuture<'static, ()> + Send + Sync + 'static>;
 
@@ -27,7 +26,7 @@ impl<T: Send + Sync + 'static> Session<T> {
             cleanup_fn: Some(Box::new(move |data| cleanup_fn(data).boxed())),
         };
 
-        if server.at(handle_path, session).await? {
+        if server.at(handle_path, session).await?.is_none() {
             Ok(())
         } else {
             Err(zbus::Error::Failure("session already exists".into()))
@@ -52,15 +51,18 @@ impl<T: Send + Sync + 'static> Session<T> {
     pub async fn close(
         &mut self,
         #[zbus(object_server)] server: &ObjectServer,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
+        super::verify_frontend(connection, &header).await?;
         server.remove::<Self, _>(&self.handle_path).await?;
-        Self::closed(&emitter).await?;
 
         if let Some(cleanup_fn) = self.cleanup_fn.take() {
             cleanup_fn(&mut self.inner).await;
         }
 
+        Self::closed(&emitter).await?;
         Ok(())
     }
 

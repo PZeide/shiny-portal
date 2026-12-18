@@ -1,3 +1,5 @@
+mod session;
+pub use session::{CaptureSession, CapturedFrame, wait_for_events};
 use std::{
     os::fd::{AsFd, BorrowedFd},
     path::Path,
@@ -57,8 +59,9 @@ pub struct OutputInfo {
     pub output: WlOutput,
     pub name: String,
     pub description: String,
-    pub position: (i32, i32),
-    pub size: Size,
+    pub logical_position: Option<(i32, i32)>,
+    pub logical_size: Option<(i32, i32)>,
+    pub scale: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -195,10 +198,6 @@ impl DamageSet {
         }
     }
 
-    pub fn is_full(&self) -> bool {
-        self.full
-    }
-
     pub fn add_many(&mut self, rects: &[DamageRect], frame_size: Size) {
         if self.full {
             return;
@@ -261,50 +260,32 @@ impl DamageSet {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
-    Anyhow(anyhow::Error),
+    #[error("buffer constraints changed")]
     BufferConstraints,
-    Stopped,
+    #[error("frame capture failed")]
     Failed,
-}
-
-impl std::fmt::Display for CaptureError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Anyhow(err) => err.fmt(f),
-            Self::BufferConstraints => f.write_str("buffer constraints changed"),
-            Self::Stopped => f.write_str("capture target stopped"),
-            Self::Failed => f.write_str("frame capture failed"),
-        }
-    }
-}
-
-impl std::error::Error for CaptureError {}
-
-impl From<anyhow::Error> for CaptureError {
-    fn from(value: anyhow::Error) -> Self {
-        Self::Anyhow(value)
-    }
 }
 
 #[derive(Debug)]
 pub struct DirectCapture {
     conn: Connection,
     globals: GlobalList,
-    outputs: Vec<OutputInfo>,
+    output_queue: EventQueue<DiscoveryState>,
+    discovery: DiscoveryState,
     toplevels: Vec<ToplevelInfo>,
     gbm: Option<GbmDevice<Card>>,
 }
 
 impl DirectCapture {
-    pub fn connect() -> anyhow::Result<Self> {
-        let conn = Connection::connect_to_env()?;
+    fn discover(conn: Connection) -> anyhow::Result<Self> {
         let (globals, _) = registry_queue_init::<RegistryState>(&conn)?;
         let mut capture = Self {
+            output_queue: conn.new_event_queue(),
             conn,
             globals,
-            outputs: Vec::new(),
+            discovery: DiscoveryState::default(),
             toplevels: Vec::new(),
             gbm: None,
         };
@@ -315,44 +296,40 @@ impl DirectCapture {
     }
 
     pub fn outputs(&self) -> &[OutputInfo] {
-        &self.outputs
+        &self.discovery.outputs
     }
 
     pub fn toplevels(&self) -> &[ToplevelInfo] {
         &self.toplevels
     }
 
-    pub fn refresh_outputs(&mut self) -> anyhow::Result<()> {
-        let mut state = DiscoveryState::default();
-        let mut event_queue = self.conn.new_event_queue::<DiscoveryState>();
+    fn refresh_outputs(&mut self) -> anyhow::Result<()> {
+        let state = &mut self.discovery;
+        let event_queue = &mut self.output_queue;
         let qh = event_queue.handle();
 
         let xdg_output_manager = self
             .globals
-            .bind::<ZxdgOutputManagerV1, _, _>(&qh, 3..=3, ())?;
+            .bind::<ZxdgOutputManagerV1, _, _>(&qh, 2..=3, ())
+            .ok();
 
         self.conn.display().get_registry(&qh, ());
-        event_queue.roundtrip(&mut state)?;
+        event_queue.roundtrip(state)?;
 
-        let xdg_outputs: Vec<ZxdgOutputV1> = state
-            .outputs
-            .iter()
-            .enumerate()
-            .map(|(index, output)| xdg_output_manager.get_xdg_output(&output.output, &qh, index))
-            .collect();
-
-        event_queue.roundtrip(&mut state)?;
-
-        for xdg_output in xdg_outputs {
-            xdg_output.destroy();
+        if let Some(manager) = xdg_output_manager {
+            for (index, output) in state.outputs.iter().enumerate() {
+                manager.get_xdg_output(&output.output, &qh, index);
+            }
+            manager.destroy();
         }
 
-        self.outputs = state.outputs;
-        info!("discovered {} wayland outputs", self.outputs.len());
-        for output in &self.outputs {
+        event_queue.roundtrip(state)?;
+
+        info!("discovered {} wayland outputs", state.outputs.len());
+        for output in &state.outputs {
             debug!(
-                "output: name={}, description={}, size={}x{}",
-                output.name, output.description, output.size.width, output.size.height
+                "output: name={}, description={}, logical_size={:?}",
+                output.name, output.description, output.logical_size
             );
         }
 
@@ -364,145 +341,36 @@ impl DirectCapture {
         let mut event_queue = self.conn.new_event_queue::<CaptureState>();
         let qh = event_queue.handle();
 
-        let _list = self
+        let Ok(list) = self
             .globals
-            .bind::<ExtForeignToplevelListV1, _, _>(&qh, 1..=1, ())?;
+            .bind::<ExtForeignToplevelListV1, _, _>(&qh, 1..=1, ())
+        else {
+            return Ok(());
+        };
 
         event_queue.roundtrip(&mut state)?;
 
-        self.toplevels = state.toplevels;
+        list.stop();
+        self.toplevels = state.toplevels.into_iter().filter(|w| w.active).collect();
         info!("discovered {} wayland toplevels", self.toplevels.len());
 
         Ok(())
     }
 
-    pub fn probe(
-        &mut self,
-        target: &CaptureTarget,
-        paint_cursors: bool,
-    ) -> anyhow::Result<CaptureProbe> {
-        let (state, _event_queue, capture_frame) =
-            self.create_frame(target, paint_cursors, true)?;
-        capture_frame.destroy();
-        self.conn.flush()?;
-
-        if self.gbm.is_none() {
-            self.gbm = state.gbm;
-        }
-
-        let size = state
-            .dmabuf_formats
-            .first()
-            .map(|format| format.size)
-            .or_else(|| state.shm_formats.first().map(|format| format.size))
-            .unwrap_or(state.session_size);
-
-        Ok(CaptureProbe {
-            size,
-            shm_formats: state.shm_formats,
-            dmabuf_formats: state.dmabuf_formats,
-            has_dmabuf_device: self.gbm.is_some(),
-        })
-    }
-
-    pub fn create_dmabuf_buffer(
-        &mut self,
-        target: &CaptureTarget,
-        preferred_fourcc: Option<u32>,
-        preferred_modifier: Option<u64>,
-    ) -> anyhow::Result<DirectCaptureBuffer> {
-        let probe = self.probe(target, false)?;
-        let Some(gbm) = self.gbm.as_ref() else {
-            anyhow::bail!("compositor did not provide a dma-buf device");
-        };
-
-        let modifier = preferred_modifier
-            .or_else(|| {
-                probe
-                    .dmabuf_formats
-                    .iter()
-                    .find_map(|format| format.modifiers.first().copied())
-            })
-            .ok_or_else(|| anyhow::anyhow!("no dma-buf modifiers were advertised"))?;
-
-        let mut candidates = Vec::new();
-        if let Some(fourcc) = preferred_fourcc {
-            candidates.extend(
-                probe
-                    .dmabuf_formats
-                    .iter()
-                    .filter(|format| {
-                        format.fourcc == fourcc && format.modifiers.contains(&modifier)
-                    })
-                    .cloned(),
-            );
-        } else {
-            for format in &probe.dmabuf_formats {
-                if format.modifiers.contains(&modifier) && !candidates.contains(format) {
-                    candidates.push(format.clone());
-                }
-            }
-        }
-
-        let mut last_error = None;
-        for format in candidates {
-            match self.create_dmabuf_buffer_for_format(gbm, format.clone(), modifier) {
-                Ok(buffer) => return Ok(buffer),
-                Err(err) => {
-                    warn!(
-                        "failed to create dma-buf buffer for fourcc=0x{:08x}, \
-                         size={}x{}, modifier=0x{:016x}: {err}",
-                        format.fourcc, format.size.width, format.size.height, modifier
-                    );
-                    last_error = Some(err);
-                }
-            }
-        }
-
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no dma-buf formats were advertised")))
-    }
-
-    pub fn dmabuf_plane_count(&self, fourcc: u32, modifier: u64) -> anyhow::Result<u32> {
-        if modifier == DRM_FORMAT_MOD_INVALID {
-            return Ok(1);
-        }
-
-        let Some(gbm) = self.gbm.as_ref() else {
-            anyhow::bail!("compositor did not provide a dma-buf device");
-        };
-
-        let format = gbm::Format::try_from(fourcc)?;
-        gbm.format_modifier_plane_count(format, Modifier::from(modifier))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "gbm could not determine plane count for fourcc=0x{fourcc:08x}, modifier=0x{modifier:016x}"
-                )
-            })
-    }
-
-    pub fn create_shm_buffer(
-        &self,
-        target: &CaptureTarget,
-        preferred_format: Option<wl_shm::Format>,
+    fn allocate_shm(
+        shm: &WlShm,
+        qh: &QueueHandle<CaptureState>,
+        format: ShmFormat,
         fd: BorrowedFd<'_>,
     ) -> anyhow::Result<DirectCaptureBuffer> {
-        let (state, event_queue, capture_frame) = self.create_frame(target, false, false)?;
-        capture_frame.destroy();
-        self.conn.flush()?;
-
-        let qh = event_queue.handle();
-        let format = choose_shm_format(&state.shm_formats, preferred_format)
-            .ok_or_else(|| anyhow::anyhow!("no compatible shm format was advertised"))?;
-
-        let shm = self.globals.bind::<WlShm, _, _>(&qh, 1..=1, ())?;
-        let pool = shm.create_pool(fd, format.byte_size().try_into()?, &qh, ());
+        let pool = shm.create_pool(fd, format.byte_size().try_into()?, qh, ());
         let buffer = pool.create_buffer(
             0,
             format.size.width as i32,
             format.size.height as i32,
             format.stride as i32,
             format.format,
-            &qh,
+            qh,
             (),
         );
 
@@ -513,98 +381,30 @@ impl DirectCapture {
         })
     }
 
-    pub fn capture_into_buffer(
+    fn open_session(
         &self,
         target: &CaptureTarget,
         paint_cursors: bool,
-        buffer: &DirectCaptureBuffer,
-        damage: &DamageSet,
-    ) -> Result<Vec<DamageRect>, CaptureError> {
-        let (mut state, mut event_queue, capture_frame) =
-            self.create_frame(target, paint_cursors, false)?;
-        let frame = &capture_frame.frame;
-
-        frame.attach_buffer(buffer.wl_buffer());
-
-        let damage_rects = damage.rects_for_frame(buffer.size());
-        if damage_rects.is_empty() {
-            debug!("capturing frame with no pending client damage");
-        } else if damage.is_full() {
-            debug!(
-                "capturing frame with full client damage at {}x{}",
-                buffer.size().width,
-                buffer.size().height
-            );
-        } else {
-            debug!(
-                "capturing frame with {} client damage rects",
-                damage_rects.len()
-            );
-        }
-
-        for rect in damage_rects {
-            frame.damage_buffer(rect.x, rect.y, rect.width, rect.height);
-        }
-
-        frame.capture();
-
-        loop {
-            if let Some(frame_state) = state.frame_state {
-                let result = match frame_state {
-                    FrameState::Ready => Ok(state.damage_rects),
-                    FrameState::Failed(WEnum::Value(FailureReason::BufferConstraints)) => {
-                        Err(CaptureError::BufferConstraints)
-                    }
-                    FrameState::Failed(WEnum::Value(FailureReason::Stopped)) => {
-                        Err(CaptureError::Stopped)
-                    }
-                    FrameState::Failed(_) => Err(CaptureError::Failed),
-                };
-
-                capture_frame.destroy();
-                self.conn
-                    .flush()
-                    .map_err(|err| CaptureError::Anyhow(err.into()))?;
-
-                return result;
-            }
-
-            if let Err(err) = event_queue.blocking_dispatch(&mut state) {
-                capture_frame.destroy();
-                let _ = self.conn.flush();
-                return Err(CaptureError::Anyhow(err.into()));
-            }
-        }
-    }
-
-    fn create_frame(
-        &self,
-        target: &CaptureTarget,
-        paint_cursors: bool,
-        find_gbm: bool,
-    ) -> anyhow::Result<(CaptureState, EventQueue<CaptureState>, CaptureFrame)> {
-        let mut state = CaptureState::new(find_gbm);
-        let mut event_queue = self.conn.new_event_queue::<CaptureState>();
-        let qh = event_queue.handle();
-
+        qh: &QueueHandle<CaptureState>,
+    ) -> anyhow::Result<ExtImageCopyCaptureSessionV1> {
         let manager = self
             .globals
-            .bind::<ExtImageCopyCaptureManagerV1, _, _>(&qh, 1..=1, ())?;
+            .bind::<ExtImageCopyCaptureManagerV1, _, _>(qh, 1..=1, ())?;
 
         let source = match target {
             CaptureTarget::Output(output) => {
                 let source_manager = self
                     .globals
-                    .bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(&qh, 1..=1, ())?;
-                let source = source_manager.create_source(output, &qh, ());
+                    .bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(qh, 1..=1, ())?;
+                let source = source_manager.create_source(output, qh, ());
                 source_manager.destroy();
                 source
             }
             CaptureTarget::Toplevel(toplevel) => {
                 let source_manager = self
                     .globals
-                    .bind::<ExtForeignToplevelImageCaptureSourceManagerV1, _, _>(&qh, 1..=1, ())?;
-                let source = source_manager.create_source(toplevel, &qh, ());
+                    .bind::<ExtForeignToplevelImageCaptureSourceManagerV1, _, _>(qh, 1..=1, ())?;
+                let source = source_manager.create_source(toplevel, qh, ());
                 source_manager.destroy();
                 source
             }
@@ -616,39 +416,23 @@ impl DirectCapture {
             Options::empty()
         };
 
-        let session = manager.create_session(&source, options, &qh, ());
+        let session = manager.create_session(&source, options, qh, ());
         source.destroy();
         manager.destroy();
 
-        let frame = session.create_frame(&qh, ());
-
-        while !state.session_done {
-            if let Err(err) = event_queue.blocking_dispatch(&mut state) {
-                frame.destroy();
-                session.destroy();
-                let _ = self.conn.flush();
-                return Err(err.into());
-            }
-        }
-
-        Ok((state, event_queue, CaptureFrame { frame, session }))
+        Ok(session)
     }
 
     fn create_dmabuf_buffer_for_format(
         &self,
         gbm: &GbmDevice<Card>,
+        stop: &std::os::unix::net::UnixStream,
         format: DmabufFormat,
         modifier: u64,
     ) -> anyhow::Result<DirectCaptureBuffer> {
         let mut state = CaptureState::new(false);
         let mut event_queue = self.conn.new_event_queue::<CaptureState>();
         let qh = event_queue.handle();
-        let linux_dmabuf = self.globals.bind::<ZwpLinuxDmabufV1, _, _>(
-            &qh,
-            4..=ZwpLinuxDmabufV1::interface().version,
-            (),
-        )?;
-
         let gbm_format = gbm::Format::try_from(format.fourcc)?;
         let bo = if modifier == DRM_FORMAT_MOD_INVALID {
             gbm.create_buffer_object::<()>(
@@ -668,7 +452,7 @@ impl DirectCapture {
         };
 
         let actual_modifier: u64 = bo.modifier().into();
-        if actual_modifier != modifier {
+        if modifier != DRM_FORMAT_MOD_INVALID && actual_modifier != modifier {
             anyhow::bail!(
                 "gbm returned modifier 0x{actual_modifier:016x}, expected 0x{modifier:016x}"
             );
@@ -683,11 +467,20 @@ impl DirectCapture {
             );
         }
 
-        let params = linux_dmabuf.create_params(&qh, ());
         let plane_count = bo.plane_count();
-        let mut plane_fds = Vec::new();
-        for plane in 0..plane_count {
-            let fd = bo.fd_for_plane(plane as i32)?;
+        let plane_fds = (0..plane_count)
+            .map(|i| bo.fd_for_plane(i as i32))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let linux_dmabuf = self.globals.bind::<ZwpLinuxDmabufV1, _, _>(
+            &qh,
+            4..=ZwpLinuxDmabufV1::interface().version,
+            (),
+        )?;
+
+        let params = linux_dmabuf.create_params(&qh, ());
+        linux_dmabuf.destroy();
+        for (plane, fd) in (0..plane_count).zip(&plane_fds) {
             params.add(
                 fd.as_fd(),
                 plane,
@@ -696,7 +489,6 @@ impl DirectCapture {
                 (modifier >> 32) as u32,
                 (modifier & 0xffffffff) as u32,
             );
-            plane_fds.push(fd);
         }
 
         params.create(
@@ -706,51 +498,29 @@ impl DirectCapture {
             zwp_linux_buffer_params_v1::Flags::empty(),
         );
 
-        let buffer = loop {
-            if let Some(result) = state.buffer_create.take() {
-                break match result {
-                    BufferCreateState::Created(buffer) => buffer,
-                    BufferCreateState::Failed => {
-                        anyhow::bail!(
-                            "compositor rejected dma-buf buffer for fourcc=0x{:08x}, \
-                             size={}x{}, modifier=0x{:016x}",
-                            format.fourcc,
-                            format.size.width,
-                            format.size.height,
-                            modifier
-                        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let result = (|| -> anyhow::Result<WlBuffer> {
+            loop {
+                event_queue.dispatch_pending(&mut state)?;
+                match state.buffer_create.take() {
+                    Some(BufferCreateState::Created(buffer)) => return Ok(buffer),
+                    Some(BufferCreateState::Failed) => {
+                        anyhow::bail!("compositor rejected DMA-BUF modifier {modifier:#x}")
                     }
-                };
+                    None => session::wait_until(&self.conn, stop, deadline)?,
+                }
             }
+        })();
 
-            event_queue.blocking_dispatch(&mut state)?;
-        };
-
-        drop(plane_fds);
+        params.destroy();
+        let buffer = result?;
 
         info!(
             "created direct dma-buf wl_buffer: fourcc=0x{:08x}, size={}x{}, planes={}, modifier=0x{:016x}",
             format.fourcc, format.size.width, format.size.height, plane_count, modifier
         );
 
-        Ok(DirectCaptureBuffer::Dmabuf {
-            buffer,
-            bo,
-            format,
-            modifier,
-        })
-    }
-}
-
-struct CaptureFrame {
-    frame: ExtImageCopyCaptureFrameV1,
-    session: ExtImageCopyCaptureSessionV1,
-}
-
-impl CaptureFrame {
-    fn destroy(self) {
-        self.frame.destroy();
-        self.session.destroy();
+        Ok(DirectCaptureBuffer::Dmabuf { buffer, bo, format })
     }
 }
 
@@ -759,7 +529,6 @@ pub enum DirectCaptureBuffer {
         buffer: WlBuffer,
         bo: BufferObject<()>,
         format: DmabufFormat,
-        modifier: u64,
     },
     Shm {
         buffer: WlBuffer,
@@ -788,27 +557,6 @@ impl DirectCaptureBuffer {
             Self::Shm { .. } => None,
         }
     }
-
-    pub fn dmabuf_format(&self) -> Option<DmabufFormat> {
-        match self {
-            Self::Dmabuf { format, .. } => Some(format.clone()),
-            Self::Shm { .. } => None,
-        }
-    }
-
-    pub fn modifier(&self) -> Option<u64> {
-        match self {
-            Self::Dmabuf { modifier, .. } => Some(*modifier),
-            Self::Shm { .. } => None,
-        }
-    }
-
-    pub fn shm_format(&self) -> Option<ShmFormat> {
-        match self {
-            Self::Dmabuf { .. } => None,
-            Self::Shm { format, .. } => Some(*format),
-        }
-    }
 }
 
 impl Drop for DirectCaptureBuffer {
@@ -823,7 +571,7 @@ impl Drop for DirectCaptureBuffer {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct DiscoveryState {
     outputs: Vec<OutputInfo>,
 }
@@ -850,8 +598,9 @@ impl Dispatch<WlRegistry, ()> for DiscoveryState {
                 output,
                 name: String::new(),
                 description: String::new(),
-                position: (0, 0),
-                size: Size::default(),
+                logical_position: None,
+                logical_size: None,
+                scale: 1,
             });
         }
     }
@@ -877,12 +626,7 @@ impl Dispatch<WlOutput, ()> for DiscoveryState {
         match event {
             wl_output::Event::Name { name } => info.name = name,
             wl_output::Event::Description { description } => info.description = description,
-            wl_output::Event::Mode { width, height, .. } => {
-                info.size = Size {
-                    width: width as u32,
-                    height: height as u32,
-                };
-            }
+            wl_output::Event::Scale { factor } if factor > 0 => info.scale = factor as u32,
             _ => {}
         }
     }
@@ -903,13 +647,10 @@ impl Dispatch<ZxdgOutputV1, usize> for DiscoveryState {
 
         match event {
             zxdg_output_v1::Event::LogicalPosition { x, y } => {
-                info.position = (x, y);
+                info.logical_position = Some((x, y));
             }
             zxdg_output_v1::Event::LogicalSize { width, height } if width > 0 && height > 0 => {
-                info.size = Size {
-                    width: width as u32,
-                    height: height as u32,
-                };
+                info.logical_size = Some((width, height));
             }
             zxdg_output_v1::Event::Name { name } if info.name.is_empty() => info.name = name,
             zxdg_output_v1::Event::Description { description } if info.description.is_empty() => {
@@ -944,6 +685,11 @@ struct CaptureState {
     toplevels: Vec<ToplevelInfo>,
     buffer_create: Option<BufferCreateState>,
     damage_rects: Vec<DamageRect>,
+    pts: i64,
+    transform: u32,
+    active_frame: Option<ExtImageCopyCaptureFrameV1>,
+    completed: Option<(CaptureProbe, Option<GbmDevice<Card>>)>,
+    stopped: bool,
 }
 
 impl CaptureState {
@@ -959,6 +705,11 @@ impl CaptureState {
             toplevels: Vec::new(),
             buffer_create: None,
             damage_rects: Vec::new(),
+            pts: 0,
+            transform: 0,
+            active_frame: None,
+            completed: None,
+            stopped: false,
         }
     }
 }
@@ -972,13 +723,19 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for CaptureState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        use ext_image_copy_capture_session_v1::Event;
+        if state.session_done && !matches!(event, Event::Done | Event::Stopped) {
+            state.session_done = false;
+            state.session_size = Size::default();
+        }
+
         match event {
             ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
                 state.session_size = Size { width, height };
 
                 for format in &mut state.shm_formats {
                     format.size = state.session_size;
-                    format.stride = width * 4;
+                    format.stride = width.saturating_mul(4);
                 }
 
                 for format in &mut state.dmabuf_formats {
@@ -991,7 +748,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for CaptureState {
                 state.shm_formats.push(ShmFormat {
                     format,
                     size: state.session_size,
-                    stride: state.session_size.width * 4,
+                    stride: state.session_size.width.saturating_mul(4),
                 });
             }
             ext_image_copy_capture_session_v1::Event::DmabufDevice { device } => {
@@ -1004,7 +761,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for CaptureState {
                     return;
                 };
 
-                let dev_id = u64::from_le_bytes(bytes);
+                let dev_id = u64::from_ne_bytes(bytes);
                 let Ok(node) = DrmNode::from_dev_id(dev_id) else {
                     warn!("failed to resolve drm node for dev id {dev_id}");
                     return;
@@ -1015,35 +772,45 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for CaptureState {
                     return;
                 };
 
-                match Card::open(&path).and_then(|card| {
-                    GbmDevice::new(card).map_err(|err| std::io::Error::other(err.to_string()))
-                }) {
+                let card = match Card::open(&path) {
+                    Ok(card) => card,
+                    Err(err) => {
+                        warn!("failed to open DRM node {}: {err}", path.display());
+                        return;
+                    }
+                };
+                match GbmDevice::new(card) {
                     Ok(gbm) => {
                         info!("using compositor dma-buf device {}", path.display());
                         state.gbm = Some(gbm);
                     }
-                    Err(err) => warn!("failed to open gbm device {}: {err}", path.display()),
+                    Err(err) => warn!("failed to initialize GBM on {}: {err}", path.display()),
                 }
             }
             ext_image_copy_capture_session_v1::Event::DmabufFormat { format, modifiers } => {
-                let modifiers = modifiers
-                    .chunks_exact(8)
-                    .filter_map(|bytes| match bytes.try_into() {
-                        Ok(bytes) => Some(u64::from_ne_bytes(bytes)),
-                        Err(err) => {
-                            warn!("failed to parse dma-buf modifier bytes: {err}");
-                            None
-                        }
-                    })
-                    .collect();
+                let (words, _) = modifiers.as_chunks::<8>();
+                let modifiers = words.iter().copied().map(u64::from_ne_bytes).collect();
                 state.dmabuf_formats.push(DmabufFormat {
                     fourcc: format,
                     modifiers,
                     size: state.session_size,
                 });
             }
-            ext_image_copy_capture_session_v1::Event::Done => state.session_done = true,
+            ext_image_copy_capture_session_v1::Event::Done => {
+                state.session_done = true;
+
+                state.completed = Some((
+                    CaptureProbe {
+                        size: state.session_size,
+                        shm_formats: std::mem::take(&mut state.shm_formats),
+                        dmabuf_formats: std::mem::take(&mut state.dmabuf_formats),
+                        has_dmabuf_device: state.gbm.is_some(),
+                    },
+                    state.gbm.take(),
+                ));
+            }
             ext_image_copy_capture_session_v1::Event::Stopped => {
+                state.stopped = true;
                 state.session_done = true;
                 state.frame_state = Some(FrameState::Failed(WEnum::Value(FailureReason::Stopped)));
             }
@@ -1055,13 +822,30 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for CaptureState {
 impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for CaptureState {
     fn event(
         state: &mut Self,
-        _: &ExtImageCopyCaptureFrameV1,
+        frame: &ExtImageCopyCaptureFrameV1,
         event: ext_image_copy_capture_frame_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.active_frame.as_ref() != Some(frame) {
+            return;
+        }
         match event {
+            ext_image_copy_capture_frame_v1::Event::PresentationTime {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => {
+                let seconds = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                state.pts = seconds
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(u64::from(tv_nsec))
+                    .min(i64::MAX as u64) as i64;
+            }
+            ext_image_copy_capture_frame_v1::Event::Transform { transform } => {
+                state.transform = transform.into()
+            }
             ext_image_copy_capture_frame_v1::Event::Ready => {
                 state.frame_state = Some(FrameState::Ready);
             }
@@ -1202,41 +986,6 @@ impl Card {
                 .open(path)?,
         ))
     }
-}
-
-fn choose_shm_format(
-    formats: &[ShmFormat],
-    preferred_format: Option<wl_shm::Format>,
-) -> Option<ShmFormat> {
-    if let Some(preferred_format) = preferred_format
-        && let Some(format) = formats
-            .iter()
-            .find(|format| format.format == preferred_format)
-            .copied()
-    {
-        return Some(format);
-    }
-
-    let preferred = [
-        wl_shm::Format::Xrgb8888,
-        wl_shm::Format::Argb8888,
-        wl_shm::Format::Xbgr8888,
-        wl_shm::Format::Abgr8888,
-        wl_shm::Format::Xrgb2101010,
-        wl_shm::Format::Argb2101010,
-        wl_shm::Format::Xbgr2101010,
-        wl_shm::Format::Abgr2101010,
-    ];
-
-    preferred
-        .into_iter()
-        .find_map(|candidate| {
-            formats
-                .iter()
-                .find(|format| format.format == candidate)
-                .copied()
-        })
-        .or_else(|| formats.first().copied())
 }
 
 pub const fn fourcc(bytes: &[u8; 4]) -> u32 {

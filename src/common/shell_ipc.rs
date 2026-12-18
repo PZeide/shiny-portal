@@ -46,6 +46,7 @@ impl ShinyShell {
         debug!("calling shell method: {target}::{method_name}");
 
         let output = Command::new(SHINY_SHELL_COMMAND)
+            .kill_on_drop(true)
             .arg("ipc")
             .arg("call")
             .arg(target)
@@ -92,6 +93,7 @@ impl ShinyShell {
         debug!("listening for shell signal: {target}::{signal}");
 
         let mut child = Command::new(SHINY_SHELL_COMMAND)
+            .kill_on_drop(true)
             .arg("ipc")
             .arg("listen")
             .arg(target)
@@ -150,14 +152,14 @@ impl ShinyShell {
         options: RegionSelectorOptions,
     ) -> Result<RegionSelectorResult, ShellError> {
         let json = serde_json::to_string(&options)?;
+        let mut rx = self
+            .listen::<RegionSelectorResult>("region-selector", "result")
+            .await?;
+
         let request_id = self
             .call::<ShellRequestResult>("region-selector", "request", &[&json])
             .await?
             .0;
-
-        let mut rx = self
-            .listen::<RegionSelectorResult>("region-selector", "result")
-            .await?;
 
         receive_matching(&mut rx, &request_id, |result, request_id| match result {
             RegionSelectorResult::Selected { key, .. }
