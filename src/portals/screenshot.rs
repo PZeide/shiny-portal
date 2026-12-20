@@ -37,9 +37,9 @@ struct ScreenshotResult {
     uri: String,
 }
 
-#[derive(Default)]
 pub struct ScreenshotPortal {
     shell: ShinyShell,
+    compression: png::Compression,
 }
 
 #[interface(name = "org.freedesktop.impl.portal.Screenshot")]
@@ -96,12 +96,19 @@ impl ScreenshotPortal {
 }
 
 impl ScreenshotPortal {
+    pub fn new(compression: png::Compression) -> Self {
+        Self {
+            shell: ShinyShell,
+            compression,
+        }
+    }
+
     async fn capture_area(&self) -> anyhow::Result<Option<String>> {
         let Some(region) = self.select_area().await.context("area selection failed")? else {
             return Ok(None);
         };
 
-        Ok(Some(capture_region(region).await?))
+        Ok(Some(capture_region(region, self.compression).await?))
     }
 
     async fn select_area(&self) -> anyhow::Result<Option<crate::common::shell_ipc::CustomRegion>> {

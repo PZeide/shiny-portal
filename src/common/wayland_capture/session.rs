@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::BufferMode;
 use rustix::event::{PollFd, PollFlags, poll};
 use std::{os::unix::net::UnixStream, time::Instant};
 
@@ -84,12 +85,13 @@ impl CaptureSession {
         mut capture: DirectCapture,
         target: &CaptureTarget,
         cursor: bool,
+        buffer_mode: BufferMode,
         stop: UnixStream,
         deadline: Instant,
     ) -> anyhow::Result<Self> {
         let mut queue = capture.conn.new_event_queue();
         let session = capture.open_session(target, cursor, &queue.handle())?;
-        let mut state = CaptureState::new(true);
+        let mut state = CaptureState::new(buffer_mode != BufferMode::Shm);
 
         let probe = loop {
             queue.dispatch_pending(&mut state)?;

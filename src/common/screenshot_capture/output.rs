@@ -15,7 +15,12 @@ pub(super) struct PendingScreenshot {
 }
 
 impl PendingScreenshot {
-    pub fn encode(source: &File, format: ShmFormat, crop: &Crop) -> anyhow::Result<Self> {
+    pub fn encode(
+        source: &File,
+        format: ShmFormat,
+        crop: &Crop,
+        compression: png::Compression,
+    ) -> anyhow::Result<Self> {
         let parent = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -29,6 +34,7 @@ impl PendingScreenshot {
         let mut file = NamedTempFile::new_in(directory.path())?;
         let size = crop.size();
         let mut encoder = png::Encoder::new(file.as_file_mut(), size.width, size.height);
+        encoder.set_compression(compression);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
 

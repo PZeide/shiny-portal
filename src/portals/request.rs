@@ -64,6 +64,7 @@ impl Request {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
+
         Ok(())
     }
 }

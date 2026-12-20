@@ -146,7 +146,14 @@ fn run(
     deadline: Instant,
     startup: &mut Option<oneshot::Sender<anyhow::Result<Node>>>,
 ) -> anyhow::Result<()> {
-    let session = CaptureSession::open(capture, &target, cursor, stop.try_clone()?, deadline)?;
+    let session = CaptureSession::open(
+        capture,
+        &target,
+        cursor,
+        config.screencast_buffer_mode,
+        stop.try_clone()?,
+        deadline,
+    )?;
     let conn = session.connection().clone();
     let state = Rc::new(RefCell::new(CastStream::new(session, config)?));
     let main_loop = pw::main_loop::MainLoopRc::new(None)?;

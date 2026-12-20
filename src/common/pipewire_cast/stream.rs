@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     common::wayland_capture::{CaptureError, CaptureSession, CapturedFrame, DamageSet},
-    config::Config,
+    config::{BufferMode, Config},
 };
 use pipewire::{
     self as pw,
@@ -27,14 +27,14 @@ type Buffer = *mut pw::sys::pw_buffer;
 
 pub(super) struct CastStream {
     session: CaptureSession,
-    config: Config,
+    max_fps: u32,
+    buffer_mode: BufferMode,
     formats: StreamFormatState,
     selected: Option<(VideoFormat, Option<u64>)>,
     buffers: HashMap<Buffer, StreamBuffer>,
     pending: Option<Buffer>,
     next_frame: Instant,
     sequence: u64,
-    shm_only: bool,
     allocation_error: Option<anyhow::Error>,
     pub playing: bool,
     pub buffer_available: bool,
@@ -43,18 +43,17 @@ pub(super) struct CastStream {
 
 impl CastStream {
     pub fn new(session: CaptureSession, config: Config) -> anyhow::Result<Self> {
-        let formats =
-            StreamFormatState::from_probe(&session.probe, true, config.allow_screencast_shm)?;
+        let formats = StreamFormatState::from_probe(&session.probe, config.screencast_buffer_mode)?;
         Ok(Self {
             session,
-            config,
+            max_fps: config.max_fps,
+            buffer_mode: config.screencast_buffer_mode,
             formats,
             selected: None,
             buffers: HashMap::new(),
             pending: None,
             next_frame: Instant::now(),
             sequence: 0,
-            shm_only: false,
             allocation_error: None,
             playing: false,
             buffer_available: false,
@@ -63,15 +62,11 @@ impl CastStream {
     }
 
     pub fn format_params(&self) -> Vec<Vec<u8>> {
-        self.formats.format_params(self.config.max_fps)
+        self.formats.format_params(self.max_fps)
     }
 
     fn refresh(&mut self) -> anyhow::Result<Vec<Vec<u8>>> {
-        self.formats = StreamFormatState::from_probe(
-            &self.session.probe,
-            !self.shm_only,
-            self.config.allow_screencast_shm,
-        )?;
+        self.formats = StreamFormatState::from_probe(&self.session.probe, self.buffer_mode)?;
 
         self.allocation_error = None;
         self.selected = None;
@@ -80,15 +75,12 @@ impl CastStream {
     }
 
     fn fallback(&mut self, error: anyhow::Error) -> anyhow::Result<Vec<Vec<u8>>> {
-        if self.shm_only
-            || !self.config.allow_screencast_shm
-            || self.session.probe.shm_formats.is_empty()
-        {
+        if self.buffer_mode != BufferMode::Auto || self.session.probe.shm_formats.is_empty() {
             return Err(error);
         }
 
         warn!("DMA-BUF negotiation failed, switching to SHM: {error}");
-        self.shm_only = true;
+        self.buffer_mode = BufferMode::Shm;
         self.refresh()
     }
 
@@ -243,9 +235,9 @@ impl CastStream {
 
         self.session.request(&buffer.capture, &buffer.damage);
         self.pending = Some(ptr);
-        if self.config.max_fps > 0 {
+        if self.max_fps > 0 {
             self.next_frame =
-                Instant::now() + Duration::from_secs_f64(1.0 / f64::from(self.config.max_fps));
+                Instant::now() + Duration::from_secs_f64(1.0 / f64::from(self.max_fps));
         }
     }
 
@@ -275,7 +267,10 @@ impl CastStream {
         let mut planes = 1;
 
         if let Some(property) = property {
-            anyhow::ensure!(!self.shm_only, "consumer rejected shared memory fallback");
+            anyhow::ensure!(
+                self.buffer_mode != BufferMode::Shm,
+                "consumer selected DMA-BUF in SHM-only mode"
+            );
             let fourcc = spa_to_drm_fourcc(format)
                 .ok_or_else(|| anyhow::anyhow!("unsupported DMA-BUF format"))?;
 
@@ -292,7 +287,7 @@ impl CastStream {
                     size,
                     format,
                     ModifierOffer::Fixed(chosen),
-                    self.config.max_fps,
+                    self.max_fps,
                 )];
                 params.extend(self.format_params());
                 return Ok(params);

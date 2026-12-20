@@ -14,6 +14,7 @@ use crate::common::{
         CaptureError, CaptureSession, CaptureTarget, DamageSet, DirectCapture, ShmFormat,
     },
 };
+use crate::config::BufferMode;
 use anyhow::Context;
 use crop::Crop;
 use output::PendingScreenshot;
@@ -22,7 +23,10 @@ use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub async fn capture_region(region: CustomRegion) -> anyhow::Result<String> {
+pub async fn capture_region(
+    region: CustomRegion,
+    compression: png::Compression,
+) -> anyhow::Result<String> {
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
     let capture = DirectCapture::connect()
         .await
@@ -38,7 +42,8 @@ pub async fn capture_region(region: CustomRegion) -> anyhow::Result<String> {
             .clone();
 
         let target = CaptureTarget::Output(output.clone());
-        let mut session = CaptureSession::open(capture, &target, false, stop, deadline)?;
+        let mut session =
+            CaptureSession::open(capture, &target, false, BufferMode::Shm, stop, deadline)?;
         let (file, format, transform) = capture_frame(&mut session, deadline)?;
         let geometry = session
             .output(&output)
@@ -58,8 +63,10 @@ pub async fn capture_region(region: CustomRegion) -> anyhow::Result<String> {
     let (file, format, crop) = tokio::time::timeout_at(deadline.into(), worker).await???;
     drop(control);
 
-    let png = tokio::task::spawn_blocking(move || PendingScreenshot::encode(&file, format, &crop))
-        .await??;
+    let png = tokio::task::spawn_blocking(move || {
+        PendingScreenshot::encode(&file, format, &crop, compression)
+    })
+    .await??;
 
     png.publish()
 }

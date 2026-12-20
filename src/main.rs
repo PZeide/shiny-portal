@@ -56,7 +56,10 @@ async fn start_portal(config: Config) -> anyhow::Result<Connection> {
     Ok(Builder::session()
         .name(PORTAL_DBUS_NAME)
         .serve_at(PORTAL_DBUS_PATH, ScreenCastPortal::new(config))
-        .serve_at(PORTAL_DBUS_PATH, ScreenshotPortal::default())
+        .serve_at(
+            PORTAL_DBUS_PATH,
+            ScreenshotPortal::new(config.screenshot_png_compression.into()),
+        )
         .build()
         .await?)
 }

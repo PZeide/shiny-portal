@@ -1,4 +1,5 @@
 use crate::common::wayland_capture::{CaptureProbe, Size, fourcc};
+use crate::config::BufferMode;
 use pipewire::spa::{
     self,
     param::{
@@ -26,11 +27,7 @@ struct StreamFormatOffer {
 }
 
 impl StreamFormatState {
-    pub(super) fn from_probe(
-        probe: &CaptureProbe,
-        allow_dma: bool,
-        allow_shm: bool,
-    ) -> anyhow::Result<Self> {
+    pub(super) fn from_probe(probe: &CaptureProbe, mode: BufferMode) -> anyhow::Result<Self> {
         anyhow::ensure!(
             probe.size.width > 0
                 && probe.size.height > 0
@@ -38,7 +35,8 @@ impl StreamFormatState {
                     <= i32::MAX as u64 / 4,
             "invalid capture dimensions"
         );
-        let dmabuf_available = allow_dma && probe.has_dmabuf_device;
+        let allow_shm = mode != BufferMode::Dmabuf;
+        let dmabuf_available = mode != BufferMode::Shm && probe.has_dmabuf_device;
         let mut offers = Vec::new();
 
         if dmabuf_available {
@@ -75,7 +73,7 @@ impl StreamFormatState {
 
         if offers.is_empty() {
             if !allow_shm && !probe.has_dmabuf_device {
-                anyhow::bail!("no usable DMA-BUF device and allow_screencast_shm is disabled");
+                anyhow::bail!("no usable DMA-BUF device for screencast_buffer_mode = dmabuf");
             }
             anyhow::bail!(
                 "no compatible PipeWire capture format (compositor advertised {} DMA-BUF and {} SHM formats, DMA-BUF usable: {dmabuf_available}, SHM allowed: {allow_shm})",
@@ -377,19 +375,28 @@ mod tests {
                 modifiers: vec![0],
             }],
         };
-        let initial = StreamFormatState::from_probe(&probe, true, true).unwrap();
+        let initial = StreamFormatState::from_probe(&probe, BufferMode::Auto).unwrap();
         let offers = initial.format_params(30);
         assert_eq!(offers.len(), 2);
         assert!(modifier_property(Pod::from_bytes(&offers[0]).unwrap()).is_some());
         assert!(modifier_property(Pod::from_bytes(&offers[1]).unwrap()).is_none());
-        let fallback = StreamFormatState::from_probe(&probe, false, true).unwrap();
+        let fallback = StreamFormatState::from_probe(&probe, BufferMode::Shm).unwrap();
         assert_eq!(fallback.format_params(30), offers[1..]);
         assert!(
-            !StreamFormatState::from_probe(&probe, true, false)
+            !StreamFormatState::from_probe(&probe, BufferMode::Dmabuf)
                 .unwrap()
                 .allows_shm(VideoFormat::BGRx)
         );
         probe.has_dmabuf_device = false;
-        assert!(StreamFormatState::from_probe(&probe, true, false).is_err());
+        assert!(StreamFormatState::from_probe(&probe, BufferMode::Dmabuf).is_err());
+        assert_eq!(
+            StreamFormatState::from_probe(&probe, BufferMode::Auto)
+                .unwrap()
+                .format_params(30),
+            offers[1..]
+        );
+        probe.has_dmabuf_device = true;
+        probe.shm_formats.clear();
+        assert!(StreamFormatState::from_probe(&probe, BufferMode::Shm).is_err());
     }
 }

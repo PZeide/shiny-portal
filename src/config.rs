@@ -8,24 +8,45 @@ use serde::Deserialize;
 const DEFAULT_CONFIG: &str = r#"# Maximum screencast capture rate. 0 disables the limit.
 max_fps = 0
 
-# Allow PipeWire to fall back to shared-memory buffers when DMA-BUF is unavailable when screencasting.
-allow_screencast_shm = true
+# Screencast buffer mode: auto, dmabuf, or shm.
+screencast_buffer_mode = "auto"
+
+# Lossless screenshot PNG compression: default or fast.
+screenshot_png_compression = "default"
 "#;
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BufferMode {
+    #[default]
+    Auto,
+    Dmabuf,
+    Shm,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PngCompression {
+    #[default]
+    Default,
+    Fast,
+}
+
+impl From<PngCompression> for png::Compression {
+    fn from(preset: PngCompression) -> Self {
+        match preset {
+            PngCompression::Default => Self::default(),
+            PngCompression::Fast => Self::Fast,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub max_fps: u32,
-    pub allow_screencast_shm: bool,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            max_fps: 0,
-            allow_screencast_shm: true,
-        }
-    }
+    pub screencast_buffer_mode: BufferMode,
+    pub screenshot_png_compression: PngCompression,
 }
 
 impl Config {

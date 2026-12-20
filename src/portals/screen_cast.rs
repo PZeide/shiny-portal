@@ -292,7 +292,6 @@ impl ScreenCastPortal {
         .await
     }
 
-    // The portal D-Bus interface fixes the method signature.
     #[allow(clippy::too_many_arguments)]
     #[zbus(out_args("response", "results"))]
     async fn start(
